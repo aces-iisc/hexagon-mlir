@@ -54,3 +54,8 @@ triton-install
 
 # Claude local memory
 /.claude/LOCAL.md
+
+triton
+triton_shared
+
+qcom_hexagon_backend/.clangd
