@@ -23,7 +23,7 @@ inline constexpr unsigned nativeVectorWidthInBytes = 128;
 inline constexpr unsigned maxElemSizeInByte = 8;
 
 /// The size of the vtcm memory size in bytes.
-inline constexpr unsigned vtcmSizeInBytes = 2 * 1024 * 1024; // 2MB
+inline constexpr unsigned vtcmSizeInBytes = 5 * 1024 * 1024;
 
 /// Based on op-operands determines the element type size.
 /// If it can't determine returns nullopt.
