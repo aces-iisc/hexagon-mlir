@@ -38,6 +38,29 @@ using namespace hexagon;
 
 namespace {
 
+// UserDMA 2D descriptor width/height/stride fields are 16 bits; larger values
+// are silently truncated.
+constexpr int64_t kMaxDma2DField = 0xFFFF;
+
+/// Static check that A (`t`) can be fetched by 2D DMA: in DDR, unit inner
+/// stride, and (if static) a row stride that fits the 16-bit stride field.
+/// A dynamic row stride is checked at runtime.
+static bool aDmaCompatible(MemRefType t) {
+  if (isInVTCMAddressSpace(t))
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(t.getStridesAndOffset(strides, offset)))
+    return false;
+  if (!ShapedType::isDynamic(strides[1]) && strides[1] != 1)
+    return false;
+  int64_t elemBytes = t.getElementTypeBitWidth() / 8;
+  if (!ShapedType::isDynamic(strides[0]) &&
+      strides[0] * elemBytes > kMaxDma2DField)
+    return false;
+  return true;
+}
+
 struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
   DecomposeHexKLMatmul(MLIRContext *ctx) : OpRewritePattern(ctx) {}
 
@@ -116,13 +139,16 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value kTilesI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, kTiles);
 
     // VTCM layout, in 2048-byte slots
-    // (k = numKTiles, n = k + numKTiles * numNTiles):
-    //   [0, k)   activation tiles
-    //   [k, n)   weight tiles
-    //   n        accumulator readback / scratch
-    //   n + 1    flat out
-    //   n + 2..  HMX config (kHmxConfigBytes, placed at the end by
-    //            setup_acc_read)
+    // (k = numKTiles, n = k + numKTiles * numNTiles, r = k if A is DMA'd
+    // else 0):
+    //   [0, k)       activation tiles
+    //   [k, n)       weight tiles
+    //   [n, n + r)   raw A tiles: 2D DMA targets, one dense row-major 32x32
+    //                tile per K tile (only when A can be DMA'd)
+    //   n + r        accumulator readback / scratch
+    //   n + r + 1    flat out
+    //   n + r + 2..  HMX config (kHmxConfigBytes, placed at the end by
+    //                setup_acc_read)
     // hexkl_micro_hmx_config_size() returns 0x4000 in HexKL 1.0.0-beta2 (v75).
     // TODO: check the runtime config size against this reservation (e.g. in
     // the setup_acc_read lowering) so a HexKL upgrade can't silently overlap
@@ -130,7 +156,14 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     constexpr int64_t kHmxConfigBytes = 16384;
     Value tailSlots = arith::ConstantIndexOp::create(
         rewriter, loc, 2 + kHmxConfigBytes / 2048);
-    Value fixedSlots = arith::AddIOp::create(rewriter, loc, kTiles, tailSlots);
+    // Full A tiles are fetched by 2D DMA into the raw A region; edge tiles
+    // (partial rows or partial K) fall back to copy_submatrix_to_f16, which
+    // zero-pads.
+    bool aDma = aDmaCompatible(lhsType);
+    Value rawSlots = aDma ? kTiles : idx0;
+    Value fixedSlots = arith::AddIOp::create(
+        rewriter, loc, arith::AddIOp::create(rewriter, loc, kTiles, rawSlots),
+        tailSlots);
 
     Value vtcmFixedBytes =
         arith::MulIOp::create(rewriter, loc, fixedSlots, idx2048);
@@ -169,10 +202,14 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
 
     // Loop-invariant offsets (see layout above)
     Value wOff = arith::MulIOp::create(rewriter, loc, kTilesI32, i32_2048);
-    Value nTilesPlus1 = arith::AddIOp::create(
-        rewriter, loc, nTilesI32,
-        arith::ConstantIntOp::create(rewriter, loc, i32Ty, 1));
-    Value scrOff = arith::MulIOp::create(rewriter, loc, nTilesPlus1, wOff);
+    // Raw A region starts at slot n = k + k * nTiles.
+    Value rawBaseSlot = arith::AddIOp::create(
+        rewriter, loc, kTiles,
+        arith::MulIOp::create(rewriter, loc, kTiles, nTiles));
+    Value scrSlot = arith::AddIOp::create(rewriter, loc, rawBaseSlot, rawSlots);
+    Value scrOff = arith::MulIOp::create(
+        rewriter, loc,
+        arith::IndexCastOp::create(rewriter, loc, i32Ty, scrSlot), i32_2048);
     Value accOff = scrOff;
     Value flatOff = arith::AddIOp::create(rewriter, loc, scrOff, i32_2048);
 
@@ -184,6 +221,36 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
           b, l, arith::MulIOp::create(b, l, j, kTilesI32), kt);
       return arith::AddIOp::create(b, l, wOff,
                                    arith::MulIOp::create(b, l, slot, i32_2048))
+          .getResult();
+    };
+
+    // A DMA setup: one completion tag per K tile, A's row stride, and the
+    // runtime check that the stride fits the 16-bit DMA field.
+    Value aTag, lhsRowStride, aDmaOk;
+    Value kFull = arith::DivUIOp::create(rewriter, loc, dimK, idx32);
+    auto rawTileType = MemRefType::get(
+        {32, 32}, lhsType.getElementType(), MemRefLayoutAttrInterface{},
+        IntegerAttr::get(rewriter.getI32Type(), 1));
+    if (aDma) {
+      aTag = memref::AllocaOp::create(
+          rewriter, loc,
+          MemRefType::get({ShapedType::kDynamic}, rewriter.getI32Type()),
+          ValueRange{kTiles});
+      lhsRowStride =
+          memref::ExtractStridedMetadataOp::create(rewriter, loc, lhs)
+              .getStrides()[0];
+      Value strideBytes = arith::MulIOp::create(
+          rewriter, loc, lhsRowStride,
+          arith::ConstantIndexOp::create(rewriter, loc,
+                                         lhsType.getElementTypeBitWidth() / 8));
+      aDmaOk = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::ule, strideBytes,
+          arith::ConstantIndexOp::create(rewriter, loc, kMaxDma2DField));
+    }
+    // Byte offset (index) of raw A tile kt.
+    auto rawTileByteOff = [&](OpBuilder &b, Location l, Value ktIdx) {
+      return arith::MulIOp::create(
+                 b, l, arith::AddIOp::create(b, l, rawBaseSlot, ktIdx), idx2048)
           .getResult();
     };
 
@@ -230,20 +297,91 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                 Value rowI32 = arith::IndexCastOp::create(br, loc, i32Ty, row);
                 Value rowTile = arith::DivUIOp::create(br, loc, rowI32, i32_32);
 
-                // Load the A strip
-                scf::ForOp::create(
-                    br, loc, idx0, kTiles, idx1, ValueRange{},
-                    [&](OpBuilder &bk, Location loc, Value ktIdx, ValueRange) {
-                      Value kt =
-                          arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
-                      hexkl::MicroHMXCopySubmatrixToF16Op::create(
-                          bk, loc, vtcm, scrOff, lhs, rowTile, kt, M, K);
-                      Value actOff =
-                          arith::MulIOp::create(bk, loc, kt, i32_2048);
-                      hexkl::MicroHMXRmToAhF16Op::create(bk, loc, vtcm, actOff,
-                                                         scrOff);
-                      scf::YieldOp::create(bk, loc);
-                    });
+                // Epilogue path for one A tile: DDR -> scratch with zero
+                // padding, then scratch -> activation layout.
+                auto copyATile = [&](OpBuilder &bk, Location l, Value kt) {
+                  hexkl::MicroHMXCopySubmatrixToF16Op::create(
+                      bk, l, vtcm, scrOff, lhs, rowTile, kt, M, K);
+                  hexkl::MicroHMXRmToAhF16Op::create(
+                      bk, l, vtcm, arith::MulIOp::create(bk, l, kt, i32_2048),
+                      scrOff);
+                };
+
+                if (!aDma) {
+                  scf::ForOp::create(br, loc, idx0, kTiles, idx1, ValueRange{},
+                                     [&](OpBuilder &bk, Location loc,
+                                         Value ktIdx, ValueRange) {
+                                       copyATile(bk, loc,
+                                                 arith::IndexCastOp::create(
+                                                     bk, loc, i32Ty, ktIdx));
+                                       scf::YieldOp::create(bk, loc);
+                                     });
+                } else {
+                  // Full 32-row strip and stride fits: DMA every full K tile.
+                  Value rowEnd = arith::AddIOp::create(br, loc, row, idx32);
+                  Value stripDma = arith::AndIOp::create(
+                      br, loc,
+                      arith::CmpIOp::create(br, loc, arith::CmpIPredicate::ule,
+                                            rowEnd, dimM),
+                      aDmaOk);
+
+                  // Issue all full-tile DMAs for the strip first.
+                  scf::IfOp::create(
+                      br, loc, stripDma, [&](OpBuilder &bi, Location loc) {
+                        scf::ForOp::create(
+                            bi, loc, idx0, kFull, idx1, ValueRange{},
+                            [&](OpBuilder &bk, Location loc, Value ktIdx,
+                                ValueRange) {
+                              Value col =
+                                  arith::MulIOp::create(bk, loc, ktIdx, idx32);
+                              Value dst = memref::ViewOp::create(
+                                  bk, loc, rawTileType, vtcm,
+                                  rawTileByteOff(bk, loc, ktIdx), ValueRange{});
+                              memref::DmaStartOp::create(
+                                  bk, loc, lhs, ValueRange{row, col}, dst,
+                                  ValueRange{idx0, idx0},
+                                  arith::ConstantIndexOp::create(bk, loc,
+                                                                 32 * 32),
+                                  aTag, ValueRange{ktIdx}, lhsRowStride, idx32);
+                              scf::YieldOp::create(bk, loc);
+                            });
+                        scf::YieldOp::create(bi, loc);
+                      });
+
+                  // Convert each K tile: DMA'd ones from the raw region,
+                  // edge ones through copy_submatrix_to_f16.
+                  scf::ForOp::create(
+                      br, loc, idx0, kTiles, idx1, ValueRange{},
+                      [&](OpBuilder &bk, Location loc, Value ktIdx,
+                          ValueRange) {
+                        Value kt =
+                            arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
+                        Value useDma = arith::AndIOp::create(
+                            bk, loc, stripDma,
+                            arith::CmpIOp::create(bk, loc,
+                                                  arith::CmpIPredicate::ult,
+                                                  ktIdx, kFull));
+                        scf::IfOp::create(
+                            bk, loc, useDma,
+                            [&](OpBuilder &bt, Location loc) {
+                              memref::DmaWaitOp::create(
+                                  bt, loc, aTag, ValueRange{ktIdx}, idx1);
+                              Value raw = arith::IndexCastOp::create(
+                                  bt, loc, i32Ty,
+                                  rawTileByteOff(bt, loc, ktIdx));
+                              hexkl::MicroHMXRmToAhF16Op::create(
+                                  bt, loc, vtcm,
+                                  arith::MulIOp::create(bt, loc, kt, i32_2048),
+                                  raw);
+                              scf::YieldOp::create(bt, loc);
+                            },
+                            [&](OpBuilder &be, Location loc) {
+                              copyATile(be, loc, kt);
+                              scf::YieldOp::create(be, loc);
+                            });
+                        scf::YieldOp::create(bk, loc);
+                      });
+                }
 
                 // One C tile per N-tile of the block
                 scf::ForOp::create(
