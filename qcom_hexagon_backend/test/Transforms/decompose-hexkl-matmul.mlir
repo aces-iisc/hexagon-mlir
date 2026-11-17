@@ -11,6 +11,11 @@
 
 // Test decompose-hexkl-matmul pass with both static and dynamic shapes
 
+// TODO: update the CHECK lines for the B-resident loop order (B column
+// blocks -> rm_to_wh, then rows of A -> copy/rm_to_ah, then acc_clear/mm per
+// N-tile). They still expect rm_to_wh inside the K loop after acc_clear, so
+// this test fails against the current pass.
+
 // Test 1: Static shapes (baseline case)
 
 func.func @test_static_shapes(%arg0: memref<32x64xf16>,

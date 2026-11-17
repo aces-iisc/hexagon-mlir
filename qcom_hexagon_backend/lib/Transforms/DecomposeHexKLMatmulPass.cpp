@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "hexagon/Conversion/LinalgToLLVM/Common.h"
 #include "hexagon/Dialect/HexKL/IR/HexKLDialect.h"
 #include "hexagon/Dialect/HexagonMem/IR/HexagonMemDialect.h"
 #include "hexagon/Transforms/Transforms.h"
@@ -61,6 +62,12 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
       return rewriter.notifyMatchFailure(op, "only 2D matmul supported");
     }
 
+    // TODO: reject non-f32 outputs. The op allows f16 outs, but every tile is
+    // written with copy_f16_to_f32_submatrix, which would overrun an f16
+    // buffer.
+    // TODO: guard empty shapes (M, N or K == 0). K == 0 makes kTilesBytes 0
+    // and the nTiles division below divides by zero.
+
     // Validate static shape compatibility if available
     if (lhsType.hasStaticShape() && rhsType.hasStaticShape() &&
         resultType.hasStaticShape()) {
@@ -91,8 +98,8 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
 
     Value i32_0 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 0);
     Value i32_32 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 32);
-    Value i32_4096 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 4096);
-    Value idx4096 = arith::ConstantIndexOp::create(rewriter, loc, 4096);
+    Value i32_2048 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 2048);
+    Value idx2048 = arith::ConstantIndexOp::create(rewriter, loc, 2048);
 
     // Get dimensions dynamically
     Value dimM = memref::DimOp::create(rewriter, loc, lhs, idx0);
@@ -108,15 +115,43 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value kTiles = arith::DivUIOp::create(rewriter, loc, kPlus31, idx32);
     Value kTilesI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, kTiles);
 
-    // VTCM layout, in 4096-byte slots (k = numKTiles):
+    // VTCM layout, in 2048-byte slots
+    // (k = numKTiles, n = k + numKTiles * numNTiles):
     //   [0, k)   activation tiles
-    //   k        scratch / weight / flat output (never live at the same time)
-    //   k + 1    accumulator readback
-    //   k + 2..  HMX config (3 slots, placed at the end by setup_acc_read)
-    Value slots =
-        arith::AddIOp::create(rewriter, loc, kTiles,
-                              arith::ConstantIndexOp::create(rewriter, loc, 5));
-    Value vtcmBytes = arith::MulIOp::create(rewriter, loc, slots, idx4096);
+    //   [k, n)   weight tiles
+    //   n        accumulator readback / scratch
+    //   n + 1    flat out
+    //   n + 2..  HMX config (kHmxConfigBytes, placed at the end by
+    //            setup_acc_read)
+    // hexkl_micro_hmx_config_size() returns 0x4000 in HexKL 1.0.0-beta2 (v75).
+    // TODO: check the runtime config size against this reservation (e.g. in
+    // the setup_acc_read lowering) so a HexKL upgrade can't silently overlap
+    // the config with data.
+    constexpr int64_t kHmxConfigBytes = 16384;
+    Value tailSlots = arith::ConstantIndexOp::create(
+        rewriter, loc, 2 + kHmxConfigBytes / 2048);
+    Value fixedSlots = arith::AddIOp::create(rewriter, loc, kTiles, tailSlots);
+
+    Value vtcmFixedBytes =
+        arith::MulIOp::create(rewriter, loc, fixedSlots, idx2048);
+    Value vtcmTotalBytes =
+        arith::ConstantIndexOp::create(rewriter, loc, vtcmSizeInBytes);
+    // TODO: this is unsigned; if the fixed slots alone exceed the VTCM size it
+    // wraps and nTiles becomes all of N. Clamp at 0 (or fail the match).
+    Value vtcmAvailBudget =
+        arith::SubIOp::create(rewriter, loc, vtcmTotalBytes, vtcmFixedBytes);
+
+    Value kTilesBytes = arith::MulIOp::create(rewriter, loc, kTiles, idx2048);
+    Value nTiles = arith::MinUIOp::create(
+        rewriter, loc,
+        arith::DivUIOp::create(rewriter, loc, vtcmAvailBudget, kTilesBytes),
+        arith::CeilDivUIOp::create(rewriter, loc, dimN, idx32));
+    Value nTilesI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, nTiles);
+
+    Value wtSlots = arith::MulIOp::create(rewriter, loc, kTiles, nTiles);
+    Value allocSlots =
+        arith::AddIOp::create(rewriter, loc, fixedSlots, wtSlots);
+    Value vtcmBytes = arith::MulIOp::create(rewriter, loc, allocSlots, idx2048);
 
     // Manual VTCM alloc; tag for bufferization and dealloc after outer loop.
     auto vtcmType =
@@ -133,81 +168,117 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     hexkl::MicroHMXSetupAccReadF16Op::create(rewriter, loc, vtcm);
 
     // Loop-invariant offsets (see layout above)
-    Value wOff = arith::MulIOp::create(rewriter, loc, kTilesI32, i32_4096);
-    Value scrOff = wOff;
-    Value flatOff = wOff;
-    Value kTilesPlus1 = arith::AddIOp::create(
-        rewriter, loc, kTilesI32,
+    Value wOff = arith::MulIOp::create(rewriter, loc, kTilesI32, i32_2048);
+    Value nTilesPlus1 = arith::AddIOp::create(
+        rewriter, loc, nTilesI32,
         arith::ConstantIntOp::create(rewriter, loc, i32Ty, 1));
-    Value accOff = arith::MulIOp::create(rewriter, loc, kTilesPlus1, i32_4096);
+    Value scrOff = arith::MulIOp::create(rewriter, loc, nTilesPlus1, wOff);
+    Value accOff = scrOff;
+    Value flatOff = arith::AddIOp::create(rewriter, loc, scrOff, i32_2048);
 
-    // Outer loop: iterate over rows (M dimension) in 32-row tiles
+    // Weight tile (j, kt) lives at wOff + (j * kTiles + kt) * 2048.
+    auto wtTileOff = [&](OpBuilder &b, Location l, Value jIdx, Value ktIdx) {
+      Value j = arith::IndexCastOp::create(b, l, i32Ty, jIdx);
+      Value kt = arith::IndexCastOp::create(b, l, i32Ty, ktIdx);
+      Value slot = arith::AddIOp::create(
+          b, l, arith::MulIOp::create(b, l, j, kTilesI32), kt);
+      return arith::AddIOp::create(b, l, wOff,
+                                   arith::MulIOp::create(b, l, slot, i32_2048))
+          .getResult();
+    };
+
+    // TODO: fall back to the original lowering if nTiles == 0. Today a zero
+    // nTiles (one B strip doesn't fit, K > ~40k) makes blockCols 0, so the
+    // outer loop below never advances. At minimum floor nTiles at 1.
+    Value blockCols = arith::MulIOp::create(rewriter, loc, nTiles, idx32);
+
+    // Outer loop: one resident B block (nTiles N-tiles) per iteration.
     auto outerFor = scf::ForOp::create(
-        rewriter, loc, idx0, dimM, idx32, ValueRange{},
-        [&](OpBuilder &b, Location loc, Value row, ValueRange) {
-          Value rowI32 = arith::IndexCastOp::create(b, loc, i32Ty, row);
-          Value rowTile = arith::DivUIOp::create(b, loc, rowI32, i32_32);
+        rewriter, loc, idx0, dimN, blockCols, ValueRange{},
+        [&](OpBuilder &b, Location loc, Value blockCol, ValueRange) {
+          // First N-tile of this block and its tile count (last may be
+          // partial).
+          Value firstNTile = arith::DivUIOp::create(b, loc, blockCol, idx32);
+          Value tilesLeft = arith::CeilDivUIOp::create(
+              b, loc, arith::SubIOp::create(b, loc, dimN, blockCol), idx32);
+          Value blockNTiles = arith::MinUIOp::create(b, loc, nTiles, tilesLeft);
 
-          // Load and layout activation tiles for this row
+          // Load the B weight
           scf::ForOp::create(
-              b, loc, idx0, kTiles, idx1, ValueRange{},
-              [&](OpBuilder &bb, Location loc, Value ktIdx, ValueRange) {
-                Value kt = arith::IndexCastOp::create(bb, loc, i32Ty, ktIdx);
-
-                // Copy activation tile to scratch
-                hexkl::MicroHMXCopySubmatrixToF16Op::create(
-                    bb, loc, vtcm, scrOff, lhs, rowTile, kt, M, K);
-
-                // Layout activation from scratch to activation buffer
-                Value actOff = arith::MulIOp::create(bb, loc, kt, i32_4096);
-                hexkl::MicroHMXRmToAhF16Op::create(bb, loc, vtcm, actOff,
-                                                   scrOff);
-
-                scf::YieldOp::create(bb, loc);
+              b, loc, idx0, blockNTiles, idx1, ValueRange{},
+              [&](OpBuilder &bj, Location loc, Value j, ValueRange) {
+                Value colTile = arith::IndexCastOp::create(
+                    bj, loc, i32Ty,
+                    arith::AddIOp::create(bj, loc, firstNTile, j));
+                scf::ForOp::create(
+                    bj, loc, idx0, kTiles, idx1, ValueRange{},
+                    [&](OpBuilder &bk, Location loc, Value ktIdx, ValueRange) {
+                      Value kt =
+                          arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
+                      hexkl::MicroHMXRmToWhF16Op::create(
+                          bk, loc, vtcm, wtTileOff(bk, loc, j, ktIdx), rhs, kt,
+                          colTile, N);
+                      scf::YieldOp::create(bk, loc);
+                    });
+                scf::YieldOp::create(bj, loc);
               });
 
-          // Inner loop: iterate over columns (N dimension) in 32-col tiles
+          // Every row strip of A activation
           scf::ForOp::create(
-              b, loc, idx0, dimN, idx32, ValueRange{},
-              [&](OpBuilder &bb, Location loc, Value col, ValueRange) {
-                Value colI32 = arith::IndexCastOp::create(bb, loc, i32Ty, col);
-                Value colTile = arith::DivUIOp::create(bb, loc, colI32, i32_32);
+              b, loc, idx0, dimM, idx32, ValueRange{},
+              [&](OpBuilder &br, Location loc, Value row, ValueRange) {
+                Value rowI32 = arith::IndexCastOp::create(br, loc, i32Ty, row);
+                Value rowTile = arith::DivUIOp::create(br, loc, rowI32, i32_32);
 
-                // Clear accumulator
-                hexkl::MicroHMXAccClearF16Op::create(bb, loc);
-
-                // Innermost loop: iterate over K tiles for accumulation
+                // Load the A strip
                 scf::ForOp::create(
-                    bb, loc, idx0, kTiles, idx1, ValueRange{},
-                    [&](OpBuilder &bbb, Location loc, Value ktIdx, ValueRange) {
+                    br, loc, idx0, kTiles, idx1, ValueRange{},
+                    [&](OpBuilder &bk, Location loc, Value ktIdx, ValueRange) {
                       Value kt =
-                          arith::IndexCastOp::create(bbb, loc, i32Ty, ktIdx);
-
-                      // Load weight tile
-                      hexkl::MicroHMXRmToWhF16Op::create(bbb, loc, vtcm, wOff,
-                                                         rhs, kt, colTile, N);
-
-                      // Perform matrix multiplication (accumulates)
-                      Value actOff2 =
-                          arith::MulIOp::create(bbb, loc, kt, i32_4096);
-                      hexkl::MicroHMXMmF16Op::create(bbb, loc, vtcm, actOff2,
-                                                     wOff);
-
-                      scf::YieldOp::create(bbb, loc);
+                          arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
+                      hexkl::MicroHMXCopySubmatrixToF16Op::create(
+                          bk, loc, vtcm, scrOff, lhs, rowTile, kt, M, K);
+                      Value actOff =
+                          arith::MulIOp::create(bk, loc, kt, i32_2048);
+                      hexkl::MicroHMXRmToAhF16Op::create(bk, loc, vtcm, actOff,
+                                                         scrOff);
+                      scf::YieldOp::create(bk, loc);
                     });
 
-                // Read accumulator
-                hexkl::MicroHMXAccReadF16Op::create(bb, loc, vtcm, accOff);
+                // One C tile per N-tile of the block
+                scf::ForOp::create(
+                    br, loc, idx0, blockNTiles, idx1, ValueRange{},
+                    [&](OpBuilder &bj, Location loc, Value j, ValueRange) {
+                      Value colTile = arith::IndexCastOp::create(
+                          bj, loc, i32Ty,
+                          arith::AddIOp::create(bj, loc, firstNTile, j));
 
-                // Convert from activation layout to flat layout
-                hexkl::MicroHMXAhToRmF16Op::create(bb, loc, vtcm, flatOff,
-                                                   accOff);
+                      hexkl::MicroHMXAccClearF16Op::create(bj, loc);
+                      scf::ForOp::create(
+                          bj, loc, idx0, kTiles, idx1, ValueRange{},
+                          [&](OpBuilder &bk, Location loc, Value ktIdx,
+                              ValueRange) {
+                            Value kt = arith::IndexCastOp::create(bk, loc,
+                                                                  i32Ty, ktIdx);
+                            Value actOff =
+                                arith::MulIOp::create(bk, loc, kt, i32_2048);
+                            hexkl::MicroHMXMmF16Op::create(
+                                bk, loc, vtcm, actOff,
+                                wtTileOff(bk, loc, j, ktIdx));
+                            scf::YieldOp::create(bk, loc);
+                          });
 
-                // Copy result to output (f16 -> f32)
-                hexkl::MicroHMXCopyF16ToF32SubmatrixOp::create(
-                    bb, loc, vtcm, flatOff, result, rowTile, colTile, M, N);
+                      hexkl::MicroHMXAccReadF16Op::create(bj, loc, vtcm,
+                                                          accOff);
+                      hexkl::MicroHMXAhToRmF16Op::create(bj, loc, vtcm, flatOff,
+                                                         accOff);
+                      hexkl::MicroHMXCopyF16ToF32SubmatrixOp::create(
+                          bj, loc, vtcm, flatOff, result, rowTile, colTile, M,
+                          N);
+                      scf::YieldOp::create(bj, loc);
+                    });
 
-                scf::YieldOp::create(bb, loc);
+                scf::YieldOp::create(br, loc);
               });
 
           scf::YieldOp::create(b, loc);
