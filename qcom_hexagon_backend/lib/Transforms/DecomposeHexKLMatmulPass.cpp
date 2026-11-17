@@ -90,7 +90,6 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value idx31 = arith::ConstantIndexOp::create(rewriter, loc, 31);
 
     Value i32_0 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 0);
-    Value i32_1 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 1);
     Value i32_32 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 32);
     Value i32_4096 = arith::ConstantIntOp::create(rewriter, loc, i32Ty, 4096);
     Value idx4096 = arith::ConstantIndexOp::create(rewriter, loc, 4096);
@@ -109,18 +108,15 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value kTiles = arith::DivUIOp::create(rewriter, loc, kPlus31, idx32);
     Value kTilesI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, kTiles);
 
-    // Calculate VTCM size: (numKTiles*2 + 2 + 3) * 4096
-    // Layout: [act_tiles | scratch_tiles | flat_out | acc_read | extra]
-    Value twoKTiles =
-        arith::MulIOp::create(rewriter, loc, kTiles,
-                              arith::ConstantIndexOp::create(rewriter, loc, 2));
-    Value dataTiles =
-        arith::AddIOp::create(rewriter, loc, twoKTiles,
-                              arith::ConstantIndexOp::create(rewriter, loc, 2));
-    Value vtcmTiles =
-        arith::AddIOp::create(rewriter, loc, dataTiles,
-                              arith::ConstantIndexOp::create(rewriter, loc, 3));
-    Value vtcmBytes = arith::MulIOp::create(rewriter, loc, vtcmTiles, idx4096);
+    // VTCM layout, in 4096-byte slots (k = numKTiles):
+    //   [0, k)   activation tiles
+    //   k        scratch / weight / flat output (never live at the same time)
+    //   k + 1    accumulator readback
+    //   k + 2..  HMX config (3 slots, placed at the end by setup_acc_read)
+    Value slots =
+        arith::AddIOp::create(rewriter, loc, kTiles,
+                              arith::ConstantIndexOp::create(rewriter, loc, 5));
+    Value vtcmBytes = arith::MulIOp::create(rewriter, loc, slots, idx4096);
 
     // Manual VTCM alloc; tag for bufferization and dealloc after outer loop.
     auto vtcmType =
@@ -136,16 +132,13 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     // Setup HMX accumulator
     hexkl::MicroHMXSetupAccReadF16Op::create(rewriter, loc, vtcm);
 
-    // Hoist loop-invariant offset calculations
-    // weightOffset = numKTiles * 4096 (weight buffer starts after activation
-    // tiles)
+    // Loop-invariant offsets (see layout above)
     Value wOff = arith::MulIOp::create(rewriter, loc, kTilesI32, i32_4096);
-
-    // flatOffset = numKTiles * 4096 (flat output buffer location)
+    Value scrOff = wOff;
     Value flatOff = wOff;
-
-    // accReadOffset = (numKTiles + 1) * 4096 (accumulator readback location)
-    Value kTilesPlus1 = arith::AddIOp::create(rewriter, loc, kTilesI32, i32_1);
+    Value kTilesPlus1 = arith::AddIOp::create(
+        rewriter, loc, kTilesI32,
+        arith::ConstantIntOp::create(rewriter, loc, i32Ty, 1));
     Value accOff = arith::MulIOp::create(rewriter, loc, kTilesPlus1, i32_4096);
 
     // Outer loop: iterate over rows (M dimension) in 32-row tiles
@@ -160,10 +153,6 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
               b, loc, idx0, kTiles, idx1, ValueRange{},
               [&](OpBuilder &bb, Location loc, Value ktIdx, ValueRange) {
                 Value kt = arith::IndexCastOp::create(bb, loc, i32Ty, ktIdx);
-
-                // scratchOffset = (numKTiles + kTile) * 4096
-                Value scrIdx = arith::AddIOp::create(bb, loc, kTilesI32, kt);
-                Value scrOff = arith::MulIOp::create(bb, loc, scrIdx, i32_4096);
 
                 // Copy activation tile to scratch
                 hexkl::MicroHMXCopySubmatrixToF16Op::create(
