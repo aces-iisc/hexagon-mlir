@@ -293,6 +293,36 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
   MatmulToHexKL(MLIRContext *ctx, bool macroMode)
       : OpRewritePattern(ctx), isMacroMode(macroMode) {}
 
+  /// If `v`'s only user is an element-wise f32 -> f16 truncation
+  /// (linalg.generic with identity maps whose body is just arith.truncf),
+  /// return that generic. Micro mode accumulates in f16 inside HMX, so
+  /// producing f16 directly is bit-identical to widening to f32 and
+  /// truncating back.
+  static linalg::GenericOp getTruncToF16User(Value v) {
+    if (!v.hasOneUse())
+      return nullptr;
+    auto g = dyn_cast<linalg::GenericOp>(*v.getUsers().begin());
+    if (!g || g.getNumDpsInputs() != 1 || g.getNumDpsInits() != 1 ||
+        g.getDpsInputOperand(0)->get() != v)
+      return nullptr;
+    if (!llvm::all_of(g.getIndexingMapsArray(),
+                      [](AffineMap m) { return m.isIdentity(); }) ||
+        !llvm::all_of(g.getIteratorTypesArray(), [](utils::IteratorType t) {
+          return t == utils::IteratorType::parallel;
+        }))
+      return nullptr;
+    Block &body = g.getRegion().front();
+    if (body.getOperations().size() != 2)
+      return nullptr;
+    auto trunc = dyn_cast<arith::TruncFOp>(body.front());
+    auto yield = dyn_cast<linalg::YieldOp>(body.back());
+    if (!trunc || !yield || trunc.getIn() != body.getArgument(0) ||
+        yield.getNumOperands() != 1 || yield.getOperand(0) != trunc ||
+        !trunc.getIn().getType().isF32() || !trunc.getType().isF16())
+      return nullptr;
+    return g;
+  }
+
   bool isConstantWeight(Value weight) const {
     return weight.getDefiningOp<arith::ConstantOp>() != nullptr;
   }
@@ -315,7 +345,9 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
     if (A.getType().getRank() < 2 || B.getType().getRank() < 2)
       return failure();
 
-    int64_t M = A.getType().getShape()[0]; // nosemgrep: reusable-workflows.semgrep_rules.cxx.rabv.check.array-access-before-reject-bounds-check,reusable-workflows.semgrep_rules.cxx.rabv.check.array-access-before-allow-bounds-check
+    int64_t M =
+        A.getType().getShape()
+            [0]; // nosemgrep: reusable-workflows.semgrep_rules.cxx.rabv.check.array-access-before-reject-bounds-check,reusable-workflows.semgrep_rules.cxx.rabv.check.array-access-before-allow-bounds-check
     int64_t K = A.getType().getShape()[1];
     int64_t N = B.getType().getShape()[1];
 
@@ -460,6 +492,21 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
       rewriter.replaceOp(op, corrected);
 
     } else {
+      // emit an f16 hexkl.matmul and skip the truncation.
+      if (cType.getElementType().isF32()) {
+        if (linalg::GenericOp trunc = getTruncToF16User(op->getResult(0))) {
+          auto f16Type =
+              RankedTensorType::get(cType.getShape(), rewriter.getF16Type());
+          Value f16Output = tensor::EmptyOp::create(
+              rewriter, loc, cType.getShape(), rewriter.getF16Type());
+          auto hexklMatmul =
+              hexkl::MatmulOp::create(rewriter, loc, f16Type, A, B, f16Output);
+          rewriter.replaceOp(trunc, hexklMatmul->getResult(0));
+          rewriter.eraseOp(op);
+          return success();
+        }
+      }
+
       Value outputOperand = tensor::EmptyOp::create(
           rewriter, loc, cType.getShape(), cType.getElementType());
 

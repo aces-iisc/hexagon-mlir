@@ -42,12 +42,13 @@ namespace {
 // are silently truncated.
 constexpr int64_t kMaxDma2DField = 0xFFFF;
 
-/// Static check that A (`t`) can be fetched by 2D DMA: in DDR, unit inner
-/// stride, and (if static) a row stride that fits the 16-bit stride field.
-/// A dynamic row stride is checked at runtime.
-static bool aDmaCompatible(MemRefType t) {
+/// Static check that a DDR operand (`t`) can be moved by 2D DMA: in DDR, unit
+/// inner stride, and (if static) a row stride that fits the 16-bit stride
+/// field. A dynamic row stride is checked at runtime.
+static bool isDmaCompatible(MemRefType t) {
   if (isInVTCMAddressSpace(t))
     return false;
+
   SmallVector<int64_t> strides;
   int64_t offset;
   if (failed(t.getStridesAndOffset(strides, offset)))
@@ -85,9 +86,6 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
       return rewriter.notifyMatchFailure(op, "only 2D matmul supported");
     }
 
-    // TODO: reject non-f32 outputs. The op allows f16 outs, but every tile is
-    // written with copy_f16_to_f32_submatrix, which would overrun an f16
-    // buffer.
     // TODO: guard empty shapes (M, N or K == 0). K == 0 makes kTilesBytes 0
     // and the nTiles division below divides by zero.
 
@@ -159,7 +157,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     // Full A tiles are fetched by 2D DMA into the raw A region; edge tiles
     // (partial rows or partial K) fall back to copy_submatrix_to_f16, which
     // zero-pads.
-    bool aDma = aDmaCompatible(lhsType);
+    bool aDma = isDmaCompatible(lhsType);
     Value rawSlots = aDma ? kTiles : idx0;
     Value fixedSlots = arith::AddIOp::create(
         rewriter, loc, arith::AddIOp::create(rewriter, loc, kTiles, rawSlots),
@@ -253,6 +251,29 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                  b, l, arith::AddIOp::create(b, l, rawBaseSlot, ktIdx), idx2048)
           .getResult();
     };
+
+    bool outF16 = resultType.getElementType().isF16();
+    bool cDma = outF16 && isDmaCompatible(resultType);
+    Value cTag, resRowStride, cDmaOk;
+    if (cDma) {
+      cTag = memref::AllocaOp::create(
+          rewriter, loc, MemRefType::get({}, rewriter.getI32Type()));
+      resRowStride =
+          memref::ExtractStridedMetadataOp::create(rewriter, loc, result)
+              .getStrides()[0];
+      Value strideBytes = arith::MulIOp::create(
+          rewriter, loc, resRowStride,
+          arith::ConstantIndexOp::create(rewriter, loc, 2));
+      cDmaOk = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::ule, strideBytes,
+          arith::ConstantIndexOp::create(rewriter, loc, kMaxDma2DField));
+    }
+    auto flatTileType = MemRefType::get(
+        {32, 32}, rewriter.getF16Type(), MemRefLayoutAttrInterface{},
+        IntegerAttr::get(rewriter.getI32Type(), 1));
+    Value flatByte = arith::MulIOp::create(
+        rewriter, loc, arith::AddIOp::create(rewriter, loc, scrSlot, idx1),
+        idx2048);
 
     // TODO: fall back to the original lowering if nTiles == 0. Today a zero
     // nTiles (one B strip doesn't fit, K > ~40k) makes blockCols 0, so the
@@ -410,9 +431,96 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                                                           accOff);
                       hexkl::MicroHMXAhToRmF16Op::create(bj, loc, vtcm, flatOff,
                                                          accOff);
-                      hexkl::MicroHMXCopyF16ToF32SubmatrixOp::create(
-                          bj, loc, vtcm, flatOff, result, rowTile, colTile, M,
-                          N);
+                      if (outF16) {
+                        Value col = arith::MulIOp::create(
+                            bj, loc,
+                            arith::AddIOp::create(bj, loc, firstNTile, j),
+                            idx32);
+                        Value flat =
+                            memref::ViewOp::create(bj, loc, flatTileType, vtcm,
+                                                   flatByte, ValueRange{});
+                        Value rows = arith::MinUIOp::create(
+                            bj, loc, idx32,
+                            arith::SubIOp::create(bj, loc, dimM, row));
+                        Value cols = arith::MinUIOp::create(
+                            bj, loc, idx32,
+                            arith::SubIOp::create(bj, loc, dimN, col));
+
+                        if (!cDma) {
+                          // fallback
+                          scf::ForOp::create(
+                              bj, loc, idx0, rows, idx1, ValueRange{},
+                              [&](OpBuilder &br, Location l, Value r,
+                                  ValueRange) {
+                                scf::ForOp::create(
+                                    br, l, idx0, cols, idx1, ValueRange{},
+                                    [&](OpBuilder &bc, Location l, Value c,
+                                        ValueRange) {
+                                      Value v = memref::LoadOp::create(
+                                          bc, l, flat, ValueRange{r, c});
+                                      memref::StoreOp::create(
+                                          bc, l, v, result,
+                                          ValueRange{arith::AddIOp::create(
+                                                         bc, l, row, r),
+                                                     arith::AddIOp::create(
+                                                         bc, l, col, c)});
+                                      scf::YieldOp::create(bc, l);
+                                    });
+                                scf::YieldOp::create(br, l);
+                              });
+                          return;
+                        }
+
+                        Value full = arith::AndIOp::create(
+                            bj, loc,
+                            arith::AndIOp::create(
+                                bj, loc,
+                                arith::CmpIOp::create(bj, loc,
+                                                      arith::CmpIPredicate::eq,
+                                                      rows, idx32),
+                                arith::CmpIOp::create(bj, loc,
+                                                      arith::CmpIPredicate::eq,
+                                                      cols, idx32)),
+                            cDmaOk);
+                        scf::IfOp::create(
+                            bj, loc, full,
+                            [&](OpBuilder &bt, Location l) {
+                              memref::DmaStartOp::create(
+                                  bt, l, flat, ValueRange{idx0, idx0}, result,
+                                  ValueRange{row, col},
+                                  arith::ConstantIndexOp::create(bt, l,
+                                                                 32 * 32),
+                                  cTag, ValueRange{}, resRowStride, idx32);
+                              memref::DmaWaitOp::create(bt, l, cTag,
+                                                        ValueRange{}, idx1);
+                              scf::YieldOp::create(bt, l);
+                            },
+                            [&](OpBuilder &be, Location l) {
+                              // Edge tile: one contiguous 1D DMA per valid row.
+                              scf::ForOp::create(
+                                  be, l, idx0, rows, idx1, ValueRange{},
+                                  [&](OpBuilder &br, Location l, Value r,
+                                      ValueRange) {
+                                    memref::DmaStartOp::create(
+                                        br, l, flat, ValueRange{r, idx0},
+                                        result,
+                                        ValueRange{arith::AddIOp::create(
+                                                       br, l, row, r),
+                                                   col},
+                                        cols, cTag, ValueRange{});
+                                    memref::DmaWaitOp::create(
+                                        br, l, cTag, ValueRange{}, idx1);
+                                    scf::YieldOp::create(br, l);
+                                  });
+                              scf::YieldOp::create(be, l);
+                            });
+
+                      } else {
+                        // fallback to f16 to f32 copy
+                        hexkl::MicroHMXCopyF16ToF32SubmatrixOp::create(
+                            bj, loc, vtcm, flatOff, result, rowTile, colTile, M,
+                            N);
+                      }
                       scf::YieldOp::create(bj, loc);
                     });
 
