@@ -42,6 +42,8 @@ namespace {
 // are silently truncated.
 constexpr int64_t kMaxDma2DField = 0xFFFF;
 
+constexpr int64_t nThreads = 4;
+
 /// Static check that a DDR operand (`t`) can be moved by 2D DMA: in DDR, unit
 /// inner stride, and (if static) a row stride that fits the 16-bit stride
 /// field. A dynamic row stride is checked at runtime.
@@ -291,25 +293,30 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
               b, loc, arith::SubIOp::create(b, loc, dimN, blockCol), idx32);
           Value blockNTiles = arith::MinUIOp::create(b, loc, nTiles, tilesLeft);
 
-          // Load the B weight
-          scf::ForOp::create(
-              b, loc, idx0, blockNTiles, idx1, ValueRange{},
-              [&](OpBuilder &bj, Location loc, Value j, ValueRange) {
-                Value colTile = arith::IndexCastOp::create(
-                    bj, loc, i32Ty,
-                    arith::AddIOp::create(bj, loc, firstNTile, j));
-                scf::ForOp::create(
-                    bj, loc, idx0, kTiles, idx1, ValueRange{},
-                    [&](OpBuilder &bk, Location loc, Value ktIdx, ValueRange) {
-                      Value kt =
-                          arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
-                      hexkl::MicroHMXRmToWhF16Op::create(
-                          bk, loc, vtcm, wtTileOff(bk, loc, j, ktIdx), rhs, kt,
-                          colTile, N);
-                      scf::YieldOp::create(bk, loc);
-                    });
-                scf::YieldOp::create(bj, loc);
-              });
+          Value bTotal = arith::MulIOp::create(b, loc, blockNTiles, kTiles);
+          auto bForall = scf::ForallOp::create(
+              b, loc, ArrayRef<OpFoldResult>{b.getIndexAttr(nThreads)},
+              ValueRange{}, std::nullopt);
+          {
+            OpBuilder::InsertionGuard g(b);
+            b.setInsertionPointToStart(bForall.getBody());
+            Value t = bForall.getInductionVars()[0];
+            scf::ForOp::create(
+                b, loc, t, bTotal,
+                arith::ConstantIndexOp::create(b, loc, nThreads), ValueRange{},
+                [&](OpBuilder &bk, Location loc, Value tile, ValueRange) {
+                  Value j = arith::DivUIOp::create(bk, loc, tile, kTiles);
+                  Value ktIdx = arith::RemUIOp::create(bk, loc, tile, kTiles);
+                  Value colTile = arith::IndexCastOp::create(
+                      bk, loc, i32Ty,
+                      arith::AddIOp::create(bk, loc, firstNTile, j));
+                  Value kt = arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
+                  hexkl::MicroHMXRmToWhF16Op::create(
+                      bk, loc, vtcm, wtTileOff(bk, loc, j, ktIdx), rhs, kt,
+                      colTile, N);
+                  scf::YieldOp::create(bk, loc);
+                });
+          }
 
           // Every row strip of A activation
           scf::ForOp::create(
