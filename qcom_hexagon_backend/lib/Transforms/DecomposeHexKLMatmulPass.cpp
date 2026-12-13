@@ -42,7 +42,7 @@ namespace {
 // are silently truncated.
 constexpr int64_t kMaxDma2DField = 0xFFFF;
 
-constexpr int64_t nThreads = 4;
+constexpr bool kBViaAhShuffle = true;
 
 /// Static check that a DDR operand (`t`) can be moved by 2D DMA: in DDR, unit
 /// inner stride, and (if static) a row stride that fits the 16-bit stride
@@ -143,8 +143,10 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     // else 0):
     //   [0, k)       activation tiles
     //   [k, n)       weight tiles
-    //   [n, n + r)   raw A tiles: 2D DMA targets, one dense row-major 32x32
-    //                tile per K tile (only when A can be DMA'd)
+    //   [n, n + r)   raw tiles: 2D DMA targets, one dense row-major 32x32
+    //                tile per K tile (only when A or B can be DMA'd). Used
+    //                for one B column at a time while converting a B block,
+    //                then for the A strip; the two phases never overlap.
     //   n + r        accumulator readback / scratch
     //   n + r + 1    flat out
     //   n + r + 2..  HMX config (kHmxConfigBytes, placed at the end by
@@ -160,7 +162,11 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     // (partial rows or partial K) fall back to copy_submatrix_to_f16, which
     // zero-pads.
     bool aDma = isDmaCompatible(lhsType);
-    Value rawSlots = aDma ? kTiles : idx0;
+    // Full B tiles are fetched by 2D DMA into the raw region and converted
+    // with HVX rm_to_ah; edge tiles keep scalar rm_to_wh.
+    bool bDma = kBViaAhShuffle && rhsType.getElementType().isF16() &&
+                isDmaCompatible(rhsType);
+    Value rawSlots = (aDma || bDma) ? kTiles : idx0;
     Value fixedSlots = arith::AddIOp::create(
         rewriter, loc, arith::AddIOp::create(rewriter, loc, kTiles, rawSlots),
         tailSlots);
@@ -224,29 +230,37 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
           .getResult();
     };
 
-    // A DMA setup: one completion tag per K tile, A's row stride, and the
-    // runtime check that the stride fits the 16-bit DMA field.
     Value aTag, lhsRowStride, aDmaOk;
+    Value rhsRowStride, bDmaOk;
     Value kFull = arith::DivUIOp::create(rewriter, loc, dimK, idx32);
     auto rawTileType = MemRefType::get(
         {32, 32}, lhsType.getElementType(), MemRefLayoutAttrInterface{},
         IntegerAttr::get(rewriter.getI32Type(), 1));
-    if (aDma) {
+    auto rawBTileType = MemRefType::get(
+        {32, 32}, rhsType.getElementType(), MemRefLayoutAttrInterface{},
+        IntegerAttr::get(rewriter.getI32Type(), 1));
+    auto rowStrideFits = [&](Value operand, MemRefType t, Value &rowStride) {
+      rowStride =
+          memref::ExtractStridedMetadataOp::create(rewriter, loc, operand)
+              .getStrides()[0];
+      Value strideBytes = arith::MulIOp::create(
+          rewriter, loc, rowStride,
+          arith::ConstantIndexOp::create(rewriter, loc,
+                                         t.getElementTypeBitWidth() / 8));
+      return arith::CmpIOp::create(
+                 rewriter, loc, arith::CmpIPredicate::ule, strideBytes,
+                 arith::ConstantIndexOp::create(rewriter, loc, kMaxDma2DField))
+          .getResult();
+    };
+    if (aDma || bDma)
       aTag = memref::AllocaOp::create(
           rewriter, loc,
           MemRefType::get({ShapedType::kDynamic}, rewriter.getI32Type()),
           ValueRange{kTiles});
-      lhsRowStride =
-          memref::ExtractStridedMetadataOp::create(rewriter, loc, lhs)
-              .getStrides()[0];
-      Value strideBytes = arith::MulIOp::create(
-          rewriter, loc, lhsRowStride,
-          arith::ConstantIndexOp::create(rewriter, loc,
-                                         lhsType.getElementTypeBitWidth() / 8));
-      aDmaOk = arith::CmpIOp::create(
-          rewriter, loc, arith::CmpIPredicate::ule, strideBytes,
-          arith::ConstantIndexOp::create(rewriter, loc, kMaxDma2DField));
-    }
+    if (aDma)
+      aDmaOk = rowStrideFits(lhs, lhsType, lhsRowStride);
+    if (bDma)
+      bDmaOk = rowStrideFits(rhs, rhsType, rhsRowStride);
     // Byte offset (index) of raw A tile kt.
     auto rawTileByteOff = [&](OpBuilder &b, Location l, Value ktIdx) {
       return arith::MulIOp::create(
@@ -293,28 +307,93 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
               b, loc, arith::SubIOp::create(b, loc, dimN, blockCol), idx32);
           Value blockNTiles = arith::MinUIOp::create(b, loc, nTiles, tilesLeft);
 
-          Value bTotal = arith::MulIOp::create(b, loc, blockNTiles, kTiles);
-          auto bForall = scf::ForallOp::create(
-              b, loc, ArrayRef<OpFoldResult>{b.getIndexAttr(nThreads)},
-              ValueRange{}, std::nullopt);
-          {
-            OpBuilder::InsertionGuard g(b);
-            b.setInsertionPointToStart(bForall.getBody());
-            Value t = bForall.getInductionVars()[0];
+          // Scalar B conversion of one tile (j, ktIdx): DDR -> WH slot.
+          auto scalarBTile = [&](OpBuilder &bk, Location l, Value j,
+                                 Value ktIdx) {
+            Value colTile = arith::IndexCastOp::create(
+                bk, l, i32Ty, arith::AddIOp::create(bk, l, firstNTile, j));
+            Value kt = arith::IndexCastOp::create(bk, l, i32Ty, ktIdx);
+            hexkl::MicroHMXRmToWhF16Op::create(
+                bk, l, vtcm, wtTileOff(bk, l, j, ktIdx), rhs, kt, colTile, N);
+          };
+
+          if (bDma) {
             scf::ForOp::create(
-                b, loc, t, bTotal,
-                arith::ConstantIndexOp::create(b, loc, nThreads), ValueRange{},
-                [&](OpBuilder &bk, Location loc, Value tile, ValueRange) {
-                  Value j = arith::DivUIOp::create(bk, loc, tile, kTiles);
-                  Value ktIdx = arith::RemUIOp::create(bk, loc, tile, kTiles);
-                  Value colTile = arith::IndexCastOp::create(
-                      bk, loc, i32Ty,
-                      arith::AddIOp::create(bk, loc, firstNTile, j));
-                  Value kt = arith::IndexCastOp::create(bk, loc, i32Ty, ktIdx);
-                  hexkl::MicroHMXRmToWhF16Op::create(
-                      bk, loc, vtcm, wtTileOff(bk, loc, j, ktIdx), rhs, kt,
-                      colTile, N);
-                  scf::YieldOp::create(bk, loc);
+                b, loc, idx0, blockNTiles, idx1, ValueRange{},
+                [&](OpBuilder &bj, Location loc, Value j, ValueRange) {
+                  Value col = arith::MulIOp::create(
+                      bj, loc, arith::AddIOp::create(bj, loc, firstNTile, j),
+                      idx32);
+                  Value colDma = arith::AndIOp::create(
+                      bj, loc,
+                      arith::CmpIOp::create(
+                          bj, loc, arith::CmpIPredicate::ule,
+                          arith::AddIOp::create(bj, loc, col, idx32), dimN),
+                      bDmaOk);
+
+                  scf::IfOp::create(
+                      bj, loc, colDma, [&](OpBuilder &bi, Location loc) {
+                        scf::ForOp::create(
+                            bi, loc, idx0, kFull, idx1, ValueRange{},
+                            [&](OpBuilder &bk, Location loc, Value ktIdx,
+                                ValueRange) {
+                              Value krow =
+                                  arith::MulIOp::create(bk, loc, ktIdx, idx32);
+                              Value dst = memref::ViewOp::create(
+                                  bk, loc, rawBTileType, vtcm,
+                                  rawTileByteOff(bk, loc, ktIdx), ValueRange{});
+                              memref::DmaStartOp::create(
+                                  bk, loc, rhs, ValueRange{krow, col}, dst,
+                                  ValueRange{idx0, idx0},
+                                  arith::ConstantIndexOp::create(bk, loc,
+                                                                 32 * 32),
+                                  aTag, ValueRange{ktIdx}, rhsRowStride, idx32);
+                              scf::YieldOp::create(bk, loc);
+                            });
+                        scf::YieldOp::create(bi, loc);
+                      });
+
+                  scf::ForOp::create(
+                      bj, loc, idx0, kTiles, idx1, ValueRange{},
+                      [&](OpBuilder &bk, Location loc, Value ktIdx,
+                          ValueRange) {
+                        Value useDma = arith::AndIOp::create(
+                            bk, loc, colDma,
+                            arith::CmpIOp::create(bk, loc,
+                                                  arith::CmpIPredicate::ult,
+                                                  ktIdx, kFull));
+                        scf::IfOp::create(
+                            bk, loc, useDma,
+                            [&](OpBuilder &bt, Location loc) {
+                              memref::DmaWaitOp::create(
+                                  bt, loc, aTag, ValueRange{ktIdx}, idx1);
+                              Value raw = arith::IndexCastOp::create(
+                                  bt, loc, i32Ty,
+                                  rawTileByteOff(bt, loc, ktIdx));
+                              hexkl::MicroHMXRmToAhF16Op::create(
+                                  bt, loc, vtcm, wtTileOff(bt, loc, j, ktIdx),
+                                  raw);
+                              scf::YieldOp::create(bt, loc);
+                            },
+                            [&](OpBuilder &be, Location loc) {
+                              scalarBTile(be, loc, j, ktIdx);
+                              scf::YieldOp::create(be, loc);
+                            });
+                        scf::YieldOp::create(bk, loc);
+                      });
+                  scf::YieldOp::create(bj, loc);
+                });
+          } else {
+            scf::ForOp::create(
+                b, loc, idx0, blockNTiles, idx1, ValueRange{},
+                [&](OpBuilder &bj, Location loc, Value j, ValueRange) {
+                  scf::ForOp::create(bj, loc, idx0, kTiles, idx1, ValueRange{},
+                                     [&](OpBuilder &bk, Location loc,
+                                         Value ktIdx, ValueRange) {
+                                       scalarBTile(bk, loc, j, ktIdx);
+                                       scf::YieldOp::create(bk, loc);
+                                     });
+                  scf::YieldOp::create(bj, loc);
                 });
           }
 
