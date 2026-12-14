@@ -38,15 +38,10 @@ using namespace hexagon;
 
 namespace {
 
-// UserDMA 2D descriptor width/height/stride fields are 16 bits; larger values
-// are silently truncated.
 constexpr int64_t kMaxDma2DField = 0xFFFF;
 
 constexpr bool kBViaAhShuffle = true;
 
-/// Static check that a DDR operand (`t`) can be moved by 2D DMA: in DDR, unit
-/// inner stride, and (if static) a row stride that fits the 16-bit stride
-/// field. A dynamic row stride is checked at runtime.
 static bool isDmaCompatible(MemRefType t) {
   if (isInVTCMAddressSpace(t))
     return false;
@@ -55,13 +50,18 @@ static bool isDmaCompatible(MemRefType t) {
   int64_t offset;
   if (failed(t.getStridesAndOffset(strides, offset)))
     return false;
-  if (!ShapedType::isDynamic(strides[1]) && strides[1] != 1)
+  if (strides[1] != 1 || ShapedType::isDynamic(strides[0]))
     return false;
   int64_t elemBytes = t.getElementTypeBitWidth() / 8;
-  if (!ShapedType::isDynamic(strides[0]) &&
-      strides[0] * elemBytes > kMaxDma2DField)
-    return false;
-  return true;
+  return strides[0] * elemBytes <= kMaxDma2DField;
+}
+
+static Value createDdrTileView(OpBuilder &b, Location loc, Value mem, Value row,
+                               Value col) {
+  SmallVector<OpFoldResult> offsets{row, col};
+  SmallVector<OpFoldResult> sizes(2, b.getIndexAttr(32));
+  SmallVector<OpFoldResult> strides(2, b.getIndexAttr(1));
+  return memref::SubViewOp::create(b, loc, mem, offsets, sizes, strides);
 }
 
 struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
@@ -159,11 +159,10 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value tailSlots = arith::ConstantIndexOp::create(
         rewriter, loc, 2 + kHmxConfigBytes / 2048);
     // Full A tiles are fetched by 2D DMA into the raw A region; edge tiles
-    // (partial rows or partial K) fall back to copy_submatrix_to_f16, which
-    // zero-pads.
+    // fall back to copy_submatrix_to_f16
     bool aDma = isDmaCompatible(lhsType);
     // Full B tiles are fetched by 2D DMA into the raw region and converted
-    // with HVX rm_to_ah; edge tiles keep scalar rm_to_wh.
+    // with HVX rm_to_ah; edge tiles fall back to scalar rm_to_wh
     bool bDma = kBViaAhShuffle && rhsType.getElementType().isF16() &&
                 isDmaCompatible(rhsType);
     Value rawSlots = (aDma || bDma) ? kTiles : idx0;
@@ -219,7 +218,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value accOff = scrOff;
     Value flatOff = arith::AddIOp::create(rewriter, loc, scrOff, i32_2048);
 
-    // Weight tile (j, kt) lives at wOff + (j * kTiles + kt) * 2048.
+    // Weight tile (j, kt) lives at wOff + (j * kTiles + kt) * 2048
     auto wtTileOff = [&](OpBuilder &b, Location l, Value jIdx, Value ktIdx) {
       Value j = arith::IndexCastOp::create(b, l, i32Ty, jIdx);
       Value kt = arith::IndexCastOp::create(b, l, i32Ty, ktIdx);
@@ -261,7 +260,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
       aDmaOk = rowStrideFits(lhs, lhsType, lhsRowStride);
     if (bDma)
       bDmaOk = rowStrideFits(rhs, rhsType, rhsRowStride);
-    // Byte offset (index) of raw A tile kt.
+    // Byte offset (index) of raw A tile kt
     auto rawTileByteOff = [&](OpBuilder &b, Location l, Value ktIdx) {
       return arith::MulIOp::create(
                  b, l, arith::AddIOp::create(b, l, rawBaseSlot, ktIdx), idx2048)
@@ -296,18 +295,16 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     // outer loop below never advances. At minimum floor nTiles at 1.
     Value blockCols = arith::MulIOp::create(rewriter, loc, nTiles, idx32);
 
-    // Outer loop: one resident B block (nTiles N-tiles) per iteration.
+    // Outer loop: one resident B block (nTiles N-tiles) per iteration
     auto outerFor = scf::ForOp::create(
         rewriter, loc, idx0, dimN, blockCols, ValueRange{},
         [&](OpBuilder &b, Location loc, Value blockCol, ValueRange) {
-          // First N-tile of this block and its tile count (last may be
-          // partial).
+          // First N-tile of this block and its tile count
           Value firstNTile = arith::DivUIOp::create(b, loc, blockCol, idx32);
           Value tilesLeft = arith::CeilDivUIOp::create(
               b, loc, arith::SubIOp::create(b, loc, dimN, blockCol), idx32);
           Value blockNTiles = arith::MinUIOp::create(b, loc, nTiles, tilesLeft);
 
-          // Scalar B conversion of one tile (j, ktIdx): DDR -> WH slot.
           auto scalarBTile = [&](OpBuilder &bk, Location l, Value j,
                                  Value ktIdx) {
             Value colTile = arith::IndexCastOp::create(
@@ -343,7 +340,9 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                                   bk, loc, rawBTileType, vtcm,
                                   rawTileByteOff(bk, loc, ktIdx), ValueRange{});
                               memref::DmaStartOp::create(
-                                  bk, loc, rhs, ValueRange{krow, col}, dst,
+                                  bk, loc,
+                                  createDdrTileView(bk, loc, rhs, krow, col),
+                                  ValueRange{idx0, idx0}, dst,
                                   ValueRange{idx0, idx0},
                                   arith::ConstantIndexOp::create(bk, loc,
                                                                  32 * 32),
@@ -424,7 +423,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                                        scf::YieldOp::create(bk, loc);
                                      });
                 } else {
-                  // Full 32-row strip and stride fits: DMA every full K tile.
+                  // Full 32-row strip and stride fits: DMA every full K tile
                   Value rowEnd = arith::AddIOp::create(br, loc, row, idx32);
                   Value stripDma = arith::AndIOp::create(
                       br, loc,
@@ -432,7 +431,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                                             rowEnd, dimM),
                       aDmaOk);
 
-                  // Issue all full-tile DMAs for the strip first.
+                  // Issue all full-tile DMAs for the strip first
                   scf::IfOp::create(
                       br, loc, stripDma, [&](OpBuilder &bi, Location loc) {
                         scf::ForOp::create(
@@ -445,7 +444,9 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                                   bk, loc, rawTileType, vtcm,
                                   rawTileByteOff(bk, loc, ktIdx), ValueRange{});
                               memref::DmaStartOp::create(
-                                  bk, loc, lhs, ValueRange{row, col}, dst,
+                                  bk, loc,
+                                  createDdrTileView(bk, loc, lhs, row, col),
+                                  ValueRange{idx0, idx0}, dst,
                                   ValueRange{idx0, idx0},
                                   arith::ConstantIndexOp::create(bk, loc,
                                                                  32 * 32),
@@ -455,8 +456,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                         scf::YieldOp::create(bi, loc);
                       });
 
-                  // Convert each K tile: DMA'd ones from the raw region,
-                  // edge ones through copy_submatrix_to_f16.
+                  // Convert each K tile
                   scf::ForOp::create(
                       br, loc, idx0, kTiles, idx1, ValueRange{},
                       [&](OpBuilder &bk, Location loc, Value ktIdx,
@@ -554,6 +554,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                                     });
                                 scf::YieldOp::create(br, l);
                               });
+                          scf::YieldOp::create(bj, loc);
                           return;
                         }
 
@@ -572,8 +573,9 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                             bj, loc, full,
                             [&](OpBuilder &bt, Location l) {
                               memref::DmaStartOp::create(
-                                  bt, l, flat, ValueRange{idx0, idx0}, result,
-                                  ValueRange{row, col},
+                                  bt, l, flat, ValueRange{idx0, idx0},
+                                  createDdrTileView(bt, l, result, row, col),
+                                  ValueRange{idx0, idx0},
                                   arith::ConstantIndexOp::create(bt, l,
                                                                  32 * 32),
                                   cTag, ValueRange{}, resRowStride, idx32);
@@ -582,7 +584,7 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
                               scf::YieldOp::create(bt, l);
                             },
                             [&](OpBuilder &be, Location l) {
-                              // Edge tile: one contiguous 1D DMA per valid row.
+                              // Edge tile: one contiguous 1D DMA per valid row
                               scf::ForOp::create(
                                   be, l, idx0, rows, idx1, ValueRange{},
                                   [&](OpBuilder &br, Location l, Value r,
