@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "HMXPower.h"
 #include "HexagonAPI.h"
 #include "HexagonBufferAlias.h"
 
@@ -32,17 +33,12 @@ void *HexagonAPI::Alloc(size_t nbytes, uint64_t alignment, bool isVtcm) {
 }
 
 uint32_t HexagonAPI::initialize_and_acquire_hmx() {
-  HAP_power_request_t request;
-  memset(&request, 0, sizeof(HAP_power_request_t));
-  request.type = HAP_power_set_HMX;
-  request.hmx.power_up = TRUE;
-
   int *power_context = (int *)malloc(sizeof(int));
 
-  int retVal = HAP_power_set((void *)power_context, &request);
+  int retVal = hexagonPowerUpHmx(power_context);
   if (retVal != AEE_SUCCESS) {
     FARF(ERROR,
-         "HMX resource allocation failed at HAP_power_set_HMX request with the "
+         "HMX resource allocation failed at the HMX power-up request with the "
          "return value %d",
          retVal);
     return retVal;
